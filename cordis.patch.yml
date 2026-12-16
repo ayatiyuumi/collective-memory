@@ -1,0 +1,3 @@
+- insert:
+    - id: collective-memory
+      name: '@local/collective-memory'
