@@ -11,8 +11,11 @@ window.__ModuleLoader__.load({
       },
     }
 
+    let sessionId = ''
     function request(path, body) {
-      return fetch(path, {
+      const joiner = path.includes('?') ? '&' : '?'
+      const target = path + joiner + 'session=' + encodeURIComponent(sessionId)
+      return fetch(target, {
         method: body ? 'POST' : 'GET',
         headers: body ? { 'content-type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
@@ -45,7 +48,11 @@ window.__ModuleLoader__.load({
       '.cm-empty{color:var(--dsw-alias-label-secondary);font-size:13px;}',
       '.cm-error{color:var(--dsw-alias-state-error-primary);font-size:13px;}',
       '.cm-note{font-size:14px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}',
-      '.cm-actions{display:flex;gap:6px;flex-shrink:0;}',
+      '.cm-actions{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;}',
+      '.cm-filters{display:flex;gap:8px;align-items:center;margin-bottom:8px;}',
+      '.cm-filters .cm-input{max-width:280px;}',
+      '.cm-chip{border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-secondary);border-radius:999px;padding:4px 9px;font:inherit;font-size:12px;cursor:pointer;}',
+      '.cm-chip[aria-pressed="true"]{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2);}',
     ].join(''))
 
     const SECTIONS = [
@@ -78,6 +85,15 @@ window.__ModuleLoader__.load({
       const savedState = React.useState(false)
       const saved = savedState[0]
       const setSaved = savedState[1]
+      const queryState = React.useState('')
+      const query = queryState[0]
+      const setQuery = queryState[1]
+      const filterState = React.useState('all')
+      const filter = filterState[0]
+      const setFilter = filterState[1]
+      const editingState = React.useState(null)
+      const editing = editingState[0]
+      const setEditing = editingState[1]
       const seenContext = React.useRef(null)
 
       const refresh = React.useCallback(() => {
@@ -118,14 +134,19 @@ window.__ModuleLoader__.load({
         }).finally(() => setBusy(false))
       }
 
-      const memories = data.memories.slice().reverse()
+      const needle = query.trim().toLowerCase()
+      const memories = data.memories.filter(item => {
+        if (filter !== 'all' && item.section !== filter && item.status !== filter) return false
+        if (!needle) return true
+        return (item.title + '\n' + item.body).toLowerCase().includes(needle)
+      }).reverse()
       const notes = data.notes.slice().reverse()
 
       return h('div', { className: 'cm-page' }, h('div', { className: 'cm-wrap' },
         h('header', { className: 'cm-head' },
           h('div', null,
             h('h1', { className: 'cm-title' }, '协同记忆'),
-            h('p', { className: 'cm-sub' }, '所有会话里的 agent 读写同一份记忆、上下文和协作记录。内容只在本次运行中保留，重启应用后清空。'),
+            h('p', { className: 'cm-sub' }, '当前工作区里的所有 agent 读写同一份记忆、上下文和协作记录。内容会保存下来，重启后仍然在。'),
           ),
         ),
         error ? h('div', { className: 'cm-error', role: 'alert' }, error) : null,
@@ -177,19 +198,47 @@ window.__ModuleLoader__.load({
           ),
         ),
         h('section', null,
-          h('div', { className: 'cm-label' }, '记忆（' + data.memories.length + '）'),
+          h('div', { className: 'cm-label' }, '记忆（' + memories.length + '/' + data.memories.length + '）'),
+          h('div', { className: 'cm-filters' },
+            h('input', {
+              className: 'cm-input',
+              value: query,
+              placeholder: '搜索标题或内容',
+              onChange: event => setQuery(event.target.value),
+            }),
+            [['all', '全部'], ['open', '未完成'], ['done', '已完成'], ...SECTIONS].map(pair => h('button', {
+              key: pair[0],
+              className: 'cm-chip',
+              'aria-pressed': filter === pair[0] ? 'true' : 'false',
+              onClick: () => setFilter(pair[0]),
+            }, pair[1])),
+          ),
           memories.length === 0
-            ? h('div', { className: 'cm-empty' }, '还没有记忆。你或任意 agent 写下的内容会出现在这里。')
+            ? h('div', { className: 'cm-empty' }, data.memories.length === 0 ? '还没有记忆。你或任意 agent 写下的内容会出现在这里。' : '没有符合条件的记忆。')
             : h('div', { className: 'cm-card' }, memories.map(item => h('article', { key: item.id, className: 'cm-item' },
               h('div', { className: 'cm-grow' },
-                h('div', { className: item.status === 'done' ? 'cm-done' : '' },
-                  h('span', { className: 'cm-tag' }, SECTION_LABEL[item.section] || item.section),
-                  item.title,
-                ),
-                item.body ? h('div', { className: 'cm-note', style: { marginTop: '4px' } }, item.body) : null,
-                h('div', { className: 'cm-meta' }, item.author + ' · ' + item.id),
+                editing && editing.id === item.id
+                  ? h('div', null,
+                    h('input', { className: 'cm-input', value: editing.title, onChange: event => setEditing({ ...editing, title: event.target.value }) }),
+                    h('textarea', { className: 'cm-area', style: { marginTop: '8px', minHeight: '64px' }, value: editing.body, onChange: event => setEditing({ ...editing, body: event.target.value }) }),
+                  )
+                  : h('div', null,
+                    h('div', { className: item.status === 'done' ? 'cm-done' : '' },
+                      h('span', { className: 'cm-tag' }, SECTION_LABEL[item.section] || item.section),
+                      item.title,
+                    ),
+                    item.body ? h('div', { className: 'cm-note', style: { marginTop: '4px' } }, item.body) : null,
+                  ),
+                h('div', { className: 'cm-meta' }, item.author + ' · ' + new Date(item.updatedAt).toLocaleString()),
               ),
               h('div', { className: 'cm-actions' },
+                editing && editing.id === item.id
+                  ? h('button', {
+                    className: 'cm-btn cm-primary',
+                    disabled: busy || !editing.title.trim(),
+                    onClick: () => run('update', editing).then(() => setEditing(null)),
+                  }, '保存')
+                  : h('button', { className: 'cm-btn', disabled: busy, onClick: () => setEditing({ id: item.id, title: item.title, body: item.body }) }, '编辑'),
                 h('button', {
                   className: 'cm-btn',
                   disabled: busy,
@@ -247,6 +296,11 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'layout'],
       apply(ctx) {
+        const sessions = ctx.get('sessions')
+        if (sessions && sessions.list) {
+          const current = sessions.list().find(item => item && item.id)
+          sessionId = current ? String(current.id) : ''
+        }
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: 'collective-memory',

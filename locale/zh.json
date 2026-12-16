@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "协同记忆",
-    "description": "所有会话里的 agent 共用同一份记忆、上下文和协作记录。左侧边栏点「协同记忆」打开；agent 用 collective_memory 工具读写。内容保存在本次运行的内存里，所有会话共用；重启应用后清空。"
+    "description": "所有会话里的 agent 共用同一份记忆、上下文和协作记录。左侧边栏点「协同记忆」打开；agent 用 collective_memory 工具读写。同一工作区的所有 agent 共用；内容由 DSH 存储持久保存，重启后仍然在。"
   }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Collective memory",
-    "description": "Every agent in every session shares one memory, context, and collaboration log. Open Collective memory from the left sidebar. Agents read and write it with the collective_memory tool. Content lives in memory for this run and is shared by every session. Restarting the app clears it."
+    "description": "Every agent in every session shares one memory, context, and collaboration log. Open Collective memory from the left sidebar. Agents read and write it with the collective_memory tool. Agents in the same workspace share it. DSH storage keeps the content, including after a restart."
   }
 }

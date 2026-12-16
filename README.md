@@ -4,6 +4,6 @@
 
 左侧边栏点「协同记忆」打开页面。agent 使用 `collective_memory` 工具读写：`remember`、`update`、`forget`、`set_context`、`post`、`list`。
 
-内容只保存在本次运行的内存里，重启应用后清空。
+每个工作区各有一份记忆。内容写入 DSH 的存储服务，重启后仍然在。页面可以搜索、筛选、编辑、完成和删除。
 
 在 DSH 的 **Plugins** 里用「添加插件」选择这个目录即可安装。

@@ -1,8 +1,10 @@
 /**
- * Collective memory: one durable store shared by every agent in the profile.
- * Agents read and write it through the collective_memory tool; the page uses
- * the same operations over host.call.
+ * Collective memory: one durable store per workspace, shared by every agent
+ * working there. Agents use the collective_memory tool; the page uses the same
+ * operations over the authenticated HTTP routes.
  */
+import { z } from 'zod'
+import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 
 const LIMITS = {
   title: 120,
@@ -12,6 +14,32 @@ const LIMITS = {
   list: 200,
 }
 const SECTIONS = ['fact', 'decision', 'task', 'preference']
+const KEY_RE = /^[A-Za-z0-9_-]+$/
+const SPEC = defineDomain({
+  name: 'collective_memory',
+  version: 1,
+  tables: {
+    workspaces: domainTable(z.object({
+      context: z.string(),
+      memories: z.array(z.object({
+        id: z.string(),
+        section: z.enum(['fact', 'decision', 'task', 'preference']),
+        title: z.string(),
+        body: z.string(),
+        status: z.enum(['open', 'done']),
+        author: z.string(),
+        createdAt: z.number(),
+        updatedAt: z.number(),
+      })),
+      notes: z.array(z.object({
+        id: z.string(),
+        text: z.string(),
+        author: z.string(),
+        createdAt: z.number(),
+      })),
+    }).strict()),
+  },
+})
 
 function emptyStore() {
   return { memories: [], context: '', notes: [] }
@@ -36,11 +64,12 @@ function agentLabel(exec) {
   return typeof raw === 'string' && raw.length > 0 ? raw.slice(0, 12) : 'agent'
 }
 
-export const inject = ['tools', 'systemPrompt', 'agents', 'webServer']
+export const inject = ['tools', 'systemPrompt', 'agents', 'webServer', 'storageDomain', 'workingDirectory']
 
 export function apply(ctx) {
+  let domain
+  const cache = new Map()
   let queue = Promise.resolve()
-  let cache = emptyStore()
   const listeners = new Set()
 
   function notify() {
@@ -55,21 +84,50 @@ export function apply(ctx) {
     return run
   }
 
-  function snapshot() {
+  function keyOf(exec) {
+    const agent = exec && exec.agent
+    return keyOfWorkspace(agent ? ctx.workingDirectory.get(agent.session) : '')
+  }
+
+  function storeOf(key) {
+    let store = cache.get(key)
+    if (!store) {
+      const saved = domain.table('workspaces').get(key)
+      store = saved
+        ? { context: saved.context, memories: saved.memories.map(item => ({ ...item })), notes: saved.notes.map(item => ({ ...item })) }
+        : emptyStore()
+      cache.set(key, store)
+    }
+    return store
+  }
+
+  async function save(key) {
+    const store = cache.get(key) || emptyStore()
+    await domain.table('workspaces').put(key, {
+      context: store.context,
+      memories: store.memories.map(item => ({ ...item })),
+      notes: store.notes.map(item => ({ ...item })),
+    })
+  }
+
+  function snapshot(key) {
+    const store = storeOf(key)
     return {
-      memories: cache.memories.map(item => ({ ...item })),
-      context: cache.context,
-      notes: cache.notes.map(item => ({ ...item })),
+      workspace: key,
+      memories: store.memories.map(item => ({ ...item })),
+      context: store.context,
+      notes: store.notes.map(item => ({ ...item })),
       updatedAt: now(),
     }
   }
 
-  function digest() {
+  function digest(key) {
+    const store = storeOf(key)
     const lines = []
-    if (cache.context) {
-      lines.push('共享上下文：', cache.context, '')
+    if (store.context) {
+      lines.push('共享上下文：', store.context, '')
     }
-    const open = cache.memories.filter(item => item.status !== 'done')
+    const open = store.memories.filter(item => item.status !== 'done')
     if (open.length > 0) {
       lines.push('共享记忆：')
       for (const item of open.slice(0, 12)) {
@@ -78,7 +136,7 @@ export function apply(ctx) {
       if (open.length > 12) lines.push('- 另有 ' + (open.length - 12) + ' 条，用 collective_memory 的 list 查看。')
       lines.push('')
     }
-    const recent = cache.notes.slice(-4)
+    const recent = store.notes.slice(-4)
     if (recent.length > 0) {
       lines.push('最近协作：')
       for (const note of recent) lines.push('- ' + note.text)
@@ -89,7 +147,8 @@ export function apply(ctx) {
     return lines.join('\n').trim()
   }
 
-  async function remember(input, author) {
+  async function remember(key, input, author) {
+    const store = storeOf(key)
     const title = clip(input.title, LIMITS.title)
     if (!title) throw new Error('title 不能为空')
     const section = SECTIONS.includes(input.section) ? input.section : 'fact'
@@ -103,14 +162,16 @@ export function apply(ctx) {
       createdAt: now(),
       updatedAt: now(),
     }
-    cache.memories.push(item)
-    if (cache.memories.length > LIMITS.list) cache.memories.splice(0, cache.memories.length - LIMITS.list)
+    store.memories.push(item)
+    if (store.memories.length > LIMITS.list) store.memories.splice(0, store.memories.length - LIMITS.list)
+    await save(key)
     notify()
     return item
   }
 
-  async function updateMemory(input) {
-    const item = cache.memories.find(entry => entry.id === input.id)
+  async function updateMemory(key, input) {
+    const store = storeOf(key)
+    const item = store.memories.find(entry => entry.id === input.id)
     if (!item) throw new Error('找不到记忆 ' + input.id)
     if (input.title !== undefined) {
       const title = clip(input.title, LIMITS.title)
@@ -121,44 +182,64 @@ export function apply(ctx) {
     if (input.section !== undefined && SECTIONS.includes(input.section)) item.section = input.section
     if (input.status === 'open' || input.status === 'done') item.status = input.status
     item.updatedAt = now()
+    await save(key)
     notify()
     return item
   }
 
-  async function forget(memoryId) {
-    const before = cache.memories.length
-    cache.memories = cache.memories.filter(item => item.id !== memoryId)
-    if (cache.memories.length === before) throw new Error('找不到记忆 ' + memoryId)
+  async function forget(key, memoryId) {
+    const store = storeOf(key)
+    const before = store.memories.length
+    store.memories = store.memories.filter(item => item.id !== memoryId)
+    if (store.memories.length === before) throw new Error('找不到记忆 ' + memoryId)
+    await save(key)
     notify()
     return { deleted: memoryId }
   }
 
-  async function setContext(text, author) {
-    cache.context = clip(text, LIMITS.context)
+  async function setContext(key, text) {
+    const store = storeOf(key)
+    store.context = clip(text, LIMITS.context)
+    await save(key)
     notify()
-    return { context: cache.context }
+    return { context: store.context }
   }
 
-  async function post(text, author) {
+  async function post(key, text, author) {
+    const store = storeOf(key)
     const note = { id: id('note'), text: clip(text, LIMITS.note), author, createdAt: now() }
     if (!note.text) throw new Error('text 不能为空')
-    cache.notes.push(note)
-    if (cache.notes.length > LIMITS.list) cache.notes.splice(0, cache.notes.length - LIMITS.list)
+    store.notes.push(note)
+    if (store.notes.length > LIMITS.list) store.notes.splice(0, store.notes.length - LIMITS.list)
+    await save(key)
     notify()
     return note
   }
 
-  async function operate(action, input, author) {
+  async function operate(key, action, input, author) {
     return locked(async () => {
-      if (action === 'list') return snapshot()
-      if (action === 'remember') return remember(input || {}, author)
-      if (action === 'update') return updateMemory(input || {})
-      if (action === 'forget') return forget(String((input || {}).id || ''))
-      if (action === 'set_context') return setContext((input || {}).text, author)
-      if (action === 'post') return post((input || {}).text, author)
+      if (action === 'list') return snapshot(key)
+      if (action === 'remember') return remember(key, input || {}, author)
+      if (action === 'update') return updateMemory(key, input || {})
+      if (action === 'forget') return forget(key, String((input || {}).id || ''))
+      if (action === 'set_context') return setContext(key, (input || {}).text)
+      if (action === 'post') return post(key, (input || {}).text, author)
       throw new Error('未知操作 ' + action)
     })
   }
+
+  ctx.effect(() => {
+    let closed = false
+    const opening = ctx.storageDomain.open(SPEC).then(opened => {
+      if (closed) return opened.close()
+      domain = opened
+      notify()
+    })
+    return () => {
+      closed = true
+      void opening.then(() => domain && domain.close())
+    }
+  })
 
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'collective-memory',
@@ -175,7 +256,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.systemPrompt.context({
     name: 'collective-memory',
     order: 900,
-    text: () => '协同记忆（所有 agent 共享）\n' + digest(),
+    text: context => '协同记忆（当前工作区的所有 agent 共享，已持久保存）\n' + digest(keyOf(context)),
   }))
 
   ctx.effect(() => ctx.tools.register({
@@ -205,7 +286,7 @@ export function apply(ctx) {
     },
     async execute(args, exec) {
       const input = args || {}
-      return operate(input.action, input, agentLabel(exec))
+      return operate(keyOf(exec), input.action, input, agentLabel(exec))
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
@@ -220,7 +301,7 @@ export function apply(ctx) {
     path: '/collective-memory/state',
     auth: 'required',
     handler: (_req, res) => {
-      locked(() => snapshot()).then(value => sendJson(res, 200, value), error => {
+      locked(() => snapshot(requestedKey(req, ctx))).then(value => sendJson(res, 200, value), error => {
         sendJson(res, 500, { error: error && error.message ? error.message : '读取失败' })
       })
     },
@@ -233,13 +314,26 @@ export function apply(ctx) {
     handler: async (req, res) => {
       try {
         const input = await readBody(req)
-        const value = await operate(input.action, input, 'page')
+        const value = await operate(requestedKey(req, ctx), input.action, input, 'page')
         sendJson(res, 200, value)
       } catch (error) {
         sendJson(res, 400, { error: error && error.message ? error.message : '保存失败' })
       }
     },
   }))
+}
+
+function requestedKey(req, ctx) {
+  const query = String(req.url || '').split('?')[1] || ''
+  const sessionId = new URLSearchParams(query).get('session') || ''
+  const agent = sessionId ? ctx.agents.list().find(item => item.id === sessionId || item.session.id === sessionId) : undefined
+  return agent ? keyOfWorkspace(ctx.workingDirectory.get(agent.session)) : 'ws_shared'
+}
+
+function keyOfWorkspace(directory) {
+  const slug = String(directory || 'shared').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '')
+  const key = ('ws_' + (slug || 'shared')).slice(0, 180)
+  return KEY_RE.test(key) ? key : 'ws_shared'
 }
 
 function sendJson(res, status, value) {

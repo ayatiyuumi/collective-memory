@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "description": "Shared memory, context, and collaboration for every agent.",
+  "dependencies": {
+    "@deepseek-ai/dsh-storage-domain": "0.3.0-rc.3",
+    "zod": "4.6.6"
+  },
   "engines": {
     "dsh": "^0.3.0-rc.3"
   },
