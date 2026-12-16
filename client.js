@@ -11,10 +11,10 @@ window.__ModuleLoader__.load({
       },
     }
 
-    let sessionId = ''
+    const sessionBox = { id: '' }
     function request(path, body) {
       const joiner = path.includes('?') ? '&' : '?'
-      const target = path + joiner + 'session=' + encodeURIComponent(sessionId)
+      const target = path + joiner + 'session=' + encodeURIComponent(sessionBox.id)
       return fetch(target, {
         method: body ? 'POST' : 'GET',
         headers: body ? { 'content-type': 'application/json' } : undefined,
@@ -88,6 +88,9 @@ window.__ModuleLoader__.load({
       const queryState = React.useState('')
       const query = queryState[0]
       const setQuery = queryState[1]
+      const noteQueryState = React.useState('')
+      const noteQuery = noteQueryState[0]
+      const setNoteQuery = noteQueryState[1]
       const filterState = React.useState('all')
       const filter = filterState[0]
       const setFilter = filterState[1]
@@ -140,7 +143,9 @@ window.__ModuleLoader__.load({
         if (!needle) return true
         return (item.title + '\n' + item.body).toLowerCase().includes(needle)
       }).reverse()
-      const notes = data.notes.slice().reverse()
+      const noteNeedle = noteQuery.trim().toLowerCase()
+      const notes = data.notes.filter(item => !noteNeedle || item.text.toLowerCase().includes(noteNeedle)).reverse()
+      const activity = (data.activity || []).slice().reverse().slice(0, 8)
 
       return h('div', { className: 'cm-page' }, h('div', { className: 'cm-wrap' },
         h('header', { className: 'cm-head' },
@@ -253,7 +258,14 @@ window.__ModuleLoader__.load({
             ))),
         ),
         h('section', { className: 'cm-card' },
-          h('div', { className: 'cm-label' }, '给其他 agent 留一条'),
+          h('div', { className: 'cm-label' }, '给其他 agent 留一条（' + notes.length + '）'),
+          h('input', {
+            className: 'cm-input',
+            style: { marginBottom: '8px' },
+            value: noteQuery,
+            placeholder: '搜索协作记录',
+            onChange: event => setNoteQuery(event.target.value),
+          }),
           h('div', { className: 'cm-row' },
             h('input', {
               className: 'cm-input',
@@ -275,10 +287,24 @@ window.__ModuleLoader__.load({
             : notes.map(item => h('div', { key: item.id, className: 'cm-item' },
               h('div', { className: 'cm-grow' },
                 h('div', { className: 'cm-note' }, item.text),
-                h('div', { className: 'cm-meta' }, item.author),
+                h('div', { className: 'cm-meta' }, item.author + ' · ' + new Date(item.createdAt).toLocaleString()),
               ),
+              h('button', {
+                className: 'cm-btn',
+                disabled: busy,
+                onClick: () => run('remove_note', { id: item.id }),
+              }, '删除'),
             )),
         ),
+        activity.length > 0 ? h('section', { className: 'cm-card' },
+          h('div', { className: 'cm-label' }, '最近改动'),
+          activity.map(item => h('div', { key: item.id, className: 'cm-item' },
+            h('div', { className: 'cm-grow' },
+              h('div', { className: 'cm-note' }, item.summary),
+              h('div', { className: 'cm-meta' }, item.action + ' · ' + item.author + ' · ' + new Date(item.createdAt).toLocaleString()),
+            ),
+          )),
+        ) : null,
       ))
     }
 
@@ -297,10 +323,17 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'layout'],
       apply(ctx) {
         const sessions = ctx.get('sessions')
-        if (sessions && sessions.list) {
-          const current = sessions.list().find(item => item && item.id)
-          sessionId = current ? String(current.id) : ''
+        const pickSession = () => {
+          if (!sessions || !sessions.list) return
+          const listed = sessions.list()
+          const current = listed.find(item => item && item.retainedBy && (item.retainedBy.mainView || 0) > 0) || listed[0]
+          sessionBox.id = current && current.id ? String(current.id) : ''
         }
+        pickSession()
+        ctx.effect(() => {
+          const timer = setInterval(pickSession, 2000)
+          return () => clearInterval(timer)
+        })
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: 'collective-memory',

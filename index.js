@@ -17,7 +17,8 @@ const SECTIONS = ['fact', 'decision', 'task', 'preference']
 const KEY_RE = /^[A-Za-z0-9_-]+$/
 const SPEC = defineDomain({
   name: 'collective_memory',
-  version: 1,
+  version: 2,
+  compatibleVersions: [1],
   tables: {
     workspaces: domainTable(z.object({
       context: z.string(),
@@ -37,12 +38,19 @@ const SPEC = defineDomain({
         author: z.string(),
         createdAt: z.number(),
       })),
+      activity: z.array(z.object({
+        id: z.string(),
+        action: z.string(),
+        summary: z.string(),
+        author: z.string(),
+        createdAt: z.number(),
+      })).default([]),
     }).strict()),
   },
 })
 
 function emptyStore() {
-  return { memories: [], context: '', notes: [] }
+  return { memories: [], context: '', notes: [], activity: [] }
 }
 
 function now() {
@@ -68,6 +76,7 @@ export const inject = ['tools', 'systemPrompt', 'agents', 'webServer', 'storageD
 
 export function apply(ctx) {
   let domain
+  let opening = Promise.resolve()
   const cache = new Map()
   let queue = Promise.resolve()
   const listeners = new Set()
@@ -89,16 +98,32 @@ export function apply(ctx) {
     return keyOfWorkspace(agent ? ctx.workingDirectory.get(agent.session) : '')
   }
 
+  async function ready() {
+    if (domain) return
+    await opening
+    if (!domain) throw new Error('协同记忆的存储没有打开。')
+  }
+
   function storeOf(key) {
     let store = cache.get(key)
     if (!store) {
       const saved = domain.table('workspaces').get(key)
       store = saved
-        ? { context: saved.context, memories: saved.memories.map(item => ({ ...item })), notes: saved.notes.map(item => ({ ...item })) }
+        ? {
+          context: saved.context,
+          memories: saved.memories.map(item => ({ ...item })),
+          notes: saved.notes.map(item => ({ ...item })),
+          activity: (saved.activity || []).map(item => ({ ...item })),
+        }
         : emptyStore()
       cache.set(key, store)
     }
     return store
+  }
+
+  function record(store, action, summary, author) {
+    store.activity.push({ id: id('act'), action, summary: clip(summary, 160), author, createdAt: now() })
+    if (store.activity.length > 50) store.activity.splice(0, store.activity.length - 50)
   }
 
   async function save(key) {
@@ -107,6 +132,7 @@ export function apply(ctx) {
       context: store.context,
       memories: store.memories.map(item => ({ ...item })),
       notes: store.notes.map(item => ({ ...item })),
+      activity: store.activity.map(item => ({ ...item })),
     })
   }
 
@@ -117,11 +143,13 @@ export function apply(ctx) {
       memories: store.memories.map(item => ({ ...item })),
       context: store.context,
       notes: store.notes.map(item => ({ ...item })),
+      activity: (store.activity || []).map(item => ({ ...item })),
       updatedAt: now(),
     }
   }
 
   function digest(key) {
+    if (!domain) return '协同记忆正在打开，打开后即可写入。'
     const store = storeOf(key)
     const lines = []
     if (store.context) {
@@ -164,6 +192,7 @@ export function apply(ctx) {
     }
     store.memories.push(item)
     if (store.memories.length > LIMITS.list) store.memories.splice(0, store.memories.length - LIMITS.list)
+    record(store, 'remember', item.title, author)
     await save(key)
     notify()
     return item
@@ -182,6 +211,7 @@ export function apply(ctx) {
     if (input.section !== undefined && SECTIONS.includes(input.section)) item.section = input.section
     if (input.status === 'open' || input.status === 'done') item.status = input.status
     item.updatedAt = now()
+    record(store, 'update', item.title, 'page')
     await save(key)
     notify()
     return item
@@ -192,6 +222,7 @@ export function apply(ctx) {
     const before = store.memories.length
     store.memories = store.memories.filter(item => item.id !== memoryId)
     if (store.memories.length === before) throw new Error('找不到记忆 ' + memoryId)
+    record(store, 'forget', memoryId, 'page')
     await save(key)
     notify()
     return { deleted: memoryId }
@@ -200,6 +231,7 @@ export function apply(ctx) {
   async function setContext(key, text) {
     const store = storeOf(key)
     store.context = clip(text, LIMITS.context)
+    record(store, 'context', store.context ? '更新了共享上下文' : '清空了共享上下文', 'page')
     await save(key)
     notify()
     return { context: store.context }
@@ -211,12 +243,25 @@ export function apply(ctx) {
     if (!note.text) throw new Error('text 不能为空')
     store.notes.push(note)
     if (store.notes.length > LIMITS.list) store.notes.splice(0, store.notes.length - LIMITS.list)
+    record(store, 'post', note.text, author)
     await save(key)
     notify()
     return note
   }
 
+  async function removeNote(key, noteId) {
+    const store = storeOf(key)
+    const before = store.notes.length
+    store.notes = store.notes.filter(item => item.id !== noteId)
+    if (store.notes.length === before) throw new Error('找不到协作记录 ' + noteId)
+    record(store, 'remove_note', noteId, 'page')
+    await save(key)
+    notify()
+    return { deleted: noteId }
+  }
+
   async function operate(key, action, input, author) {
+    await ready()
     return locked(async () => {
       if (action === 'list') return snapshot(key)
       if (action === 'remember') return remember(key, input || {}, author)
@@ -224,13 +269,14 @@ export function apply(ctx) {
       if (action === 'forget') return forget(key, String((input || {}).id || ''))
       if (action === 'set_context') return setContext(key, (input || {}).text)
       if (action === 'post') return post(key, (input || {}).text, author)
+      if (action === 'remove_note') return removeNote(key, String((input || {}).id || ''))
       throw new Error('未知操作 ' + action)
     })
   }
 
   ctx.effect(() => {
     let closed = false
-    const opening = ctx.storageDomain.open(SPEC).then(opened => {
+    opening = ctx.storageDomain.open(SPEC).then(opened => {
       if (closed) return opened.close()
       domain = opened
       notify()
@@ -268,7 +314,7 @@ export function apply(ctx) {
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'remember', 'update', 'forget', 'set_context', 'post'],
+          enum: ['list', 'remember', 'update', 'forget', 'set_context', 'post', 'remove_note'],
           description: '要执行的操作。',
         },
         title: { type: 'string', description: 'remember 或 update 的标题，120 字以内。' },
